@@ -818,6 +818,134 @@ class WidthProcessor:
         mask_sections = self.gdf_nodescale_widths["node_id"].isin(sections_with_intersection)
         self.gdf_nodescale_widths.loc[mask_sections, "valid"] += np.uint8(2)
 
+    def set_node_intersection_flag(self, distance_threshold=5.0):
+        """
+        Add a 'node_intersection' flag to node-scale widths.
+
+        0 = distance between node and geometry >= 5 meters
+        1 = distance between node and geometry < 5 meters
+
+        :param distance_threshold: float
+            Distance threshold in meters (default: 5.0).
+        """
+
+        _logger = logging.getLogger(
+            "WidthProcessing.set_node_intersection_flag"
+        )
+
+        _logger.info("Compute node distance flag")
+
+        if distance_threshold <= 0:
+            raise ValueError("Distance threshold must be positive")
+
+        # Initialise flag
+        self.gdf_nodescale_widths["node_intersection"] = np.uint8(0)
+
+        # Get nodes
+        gdf_nodes = self.gdf_nodes[
+            ["node_id", "geometry"]
+        ].copy()
+
+        # Get geometries
+        gdf_geom = self.gdf_nodescale_widths[
+            ["node_id", "geometry"]
+        ].copy()
+
+        # Check CRS
+        if gdf_nodes.crs is None or gdf_geom.crs is None:
+            raise ValueError("Missing CRS for nodes or geometries")
+
+        _logger.info(f"Original nodes CRS: {gdf_nodes.crs}")
+        _logger.info(f"Original geometries CRS: {gdf_geom.crs}")
+
+        # Select a projected CRS in meters
+        crs_metric = gdf_nodes.estimate_utm_crs()
+
+        if crs_metric is None:
+            raise ValueError("Unable to determine a metric CRS")
+
+        # Reproject both GeoDataFrames
+        gdf_nodes = gdf_nodes.to_crs(crs_metric)
+        gdf_geom = gdf_geom.to_crs(crs_metric)
+
+        _logger.info(f"Metric CRS used: {crs_metric}")
+
+        # Match nodes and geometries using node_id
+        gdf_nodes = gdf_nodes.drop_duplicates("node_id")
+        gdf_geom = gdf_geom.drop_duplicates("node_id")
+
+        # Prepare node geometries
+        gdf_nodes = gdf_nodes.rename(
+            columns={"geometry": "node_geometry"}
+        )
+
+        # Merge nodes and geometries
+        gdf_merged = gdf_geom.merge(
+            gdf_nodes[["node_id", "node_geometry"]],
+            on="node_id",
+            how="left"
+        )
+
+        # Compute distance between each node and its geometry
+        def compute_distance(row):
+
+            node_geom = row["node_geometry"]
+            geom = row["geometry"]
+
+            if node_geom is None or geom is None:
+                return np.nan
+
+            if node_geom.is_empty or geom.is_empty:
+                return np.nan
+
+            return node_geom.distance(geom)
+
+        gdf_merged["distance_node"] = gdf_merged.apply(
+            compute_distance,
+            axis=1
+        )
+
+        # Set flag according to distance threshold
+        gdf_merged["node_intersection"] = (
+            gdf_merged["distance_node"] < distance_threshold
+        ).astype(np.uint8)
+
+        # Transfer flags to original GeoDataFrame
+        flag_by_node = gdf_merged.set_index("node_id")[
+            "node_intersection"
+        ]
+
+        self.gdf_nodescale_widths["node_intersection"] = (
+            self.gdf_nodescale_widths["node_id"]
+            .map(flag_by_node)
+            .fillna(0)
+            .astype(np.uint8)
+        )
+
+        # Logs
+        _logger.info(
+            f"Number of nodes within {distance_threshold} m: "
+            f"{self.gdf_nodescale_widths['node_intersection'].sum()}"
+        )
+
+        _logger.info(
+            f"Minimum distance: "
+            f"{gdf_merged['distance_node'].min()} m"
+        )
+
+        _logger.info(
+            f"Maximum distance: "
+            f"{gdf_merged['distance_node'].max()} m"
+        )
+
+        _logger.info(
+            f"Number of nodes with distance >= {distance_threshold} m: "
+            f"{(gdf_merged['distance_node'] >= distance_threshold).sum()}"
+        )
+
+        _logger.info("Node distance flag computed")
+
+
 
     def processing(
         self,
@@ -901,6 +1029,15 @@ class WidthProcessor:
         except Exception as err:
             _logger.error(err)
             _logger.info("Valid flag computed ko..")
+            raise Exception
+        
+        try:
+            self.set_node_intersection_flag()
+
+            _logger.info("Valid flag node intersection computed..")
+        except Exception as err:
+            _logger.error(err)
+            _logger.info("Valid flag node intersection computed ko..")
             raise Exception
 
         return str_fpath_wm_tif, str_fpath_wm_out
